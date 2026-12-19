@@ -1979,6 +1979,40 @@ function 生成Shadowrocket订阅(wg, masque) {
     return b64(te.encode(links.join("\n")));
 }
 
+/**
+ * 生成 Egern 订阅正文（proxies: YAML 列表，见 Egern 文档 Subscription File Format）。
+ * Egern 只认标准 WireGuard：去掉 Amnezia 混淆参数，MASQUE / OpenVPN 落地不输出。
+ * 节点为 AmneziaWG 端点展开的全部组合（网段 × 端口），名称 WARP-<网段>-<端口>。
+ * @param {object} wg AmneziaWG 设备记录（KV warp:wg:v1）
+ * @param {object} masque MASQUE 设备记录（仅供 expandEndpoints 签名兼容）
+ * @returns {string} Egern 订阅 YAML 正文
+ */
+function 生成Egern订阅(wg, masque) {
+    assertWgPrivateKey(wg.privateKey);
+    const used = new Set();
+    const blocks = expandEndpoints(PROTOCOL_AWG, masque).map((endpoint) => {
+        const fallback = defaultEndpoint(PROTOCOL_AWG, undefined);
+        const target = parseEndpoint(endpoint, fallback.port, fallback);
+        const seg = String(target.ip).split(".").slice(0, 3).join(".");
+        const name = uniqueNodeName(used, `WARP-${seg}-${target.port}`);
+        return [
+            "  - wireguard:",
+            `      name: "${name}"`,
+            `      server: ${target.ip}`,
+            `      port: ${target.port}`,
+            `      private_key: "${wg.privateKey}"`,
+            `      peer_public_key: "${wg.serverPublicKey || WG_SERVER_PUBLIC_KEY}"`,
+            `      local_ipv4: ${SR_TUNNEL_IP}/32`,
+            `      dns_servers: [${CFG.dns.map((d) => `"${d}"`).join(", ")}]`,
+            "      reserved: [0, 0, 0]",
+            `      mtu: ${CFG.mtu}`,
+            `      keepalive: ${SR_KEEPALIVE}`,
+        ].join("\n");
+    });
+    if (!blocks.length) throw new Error("egern subscription is empty");
+    return `proxies:\n${blocks.join("\n")}\n`;
+}
+
 /* ---------------------------------------------------------------------------
  * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
@@ -3057,10 +3091,16 @@ async function handleSub(env, url, ua) {
     if (!wg || !masque) return subNotFound();
 
     // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
+    // Egern：format=egern 参数或 UA 含 egern 时返回 proxies: YAML（标准 WireGuard 节点）
     const shadowrocket = isShadowrocketUa(ua);
+    const egern = !shadowrocket && (
+        String(url.searchParams.get("format") || "").toLowerCase() === "egern"
+        || String(ua || "").toLowerCase().includes("egern"));
     let body = "";
     try {
-        if (shadowrocket) {
+        if (egern) {
+            body = 生成Egern订阅(wg, masque);
+        } else if (shadowrocket) {
             // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存）
             body = 生成Shadowrocket订阅(wg, masque);
         } else {
