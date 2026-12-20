@@ -2013,6 +2013,36 @@ function 生成Egern订阅(wg, masque) {
     return `proxies:\n${blocks.join("\n")}\n`;
 }
 
+/**
+ * 生成 v2rayN 通用订阅正文：wireguard:// 分享链接列表整体 Base64。
+ * v2rayN 只认标准 WireGuard 分享链接（WireguardFmt），Mihomo YAML 会被当自定义配置。
+ * 节点与 Egern 版一致：AmneziaWG 端点展开全部组合，名称 WARP-<网段>-<端口>。
+ * @param {object} wg AmneziaWG 设备记录（KV warp:wg:v1）
+ * @param {object} masque MASQUE 设备记录（仅供 expandEndpoints 签名兼容）
+ * @returns {string} Base64 订阅正文
+ */
+function 生成V2ray订阅(wg, masque) {
+    assertWgPrivateKey(wg.privateKey);
+    const used = new Set();
+    const links = expandEndpoints(PROTOCOL_AWG, masque).map((endpoint) => {
+        const fallback = defaultEndpoint(PROTOCOL_AWG, undefined);
+        const target = parseEndpoint(endpoint, fallback.port, fallback);
+        const seg = String(target.ip).split(".").slice(0, 3).join(".");
+        const name = uniqueNodeName(used, `WARP-${seg}-${target.port}`);
+        const query = [
+            `publickey=${encodeURIComponent(wg.serverPublicKey || WG_SERVER_PUBLIC_KEY)}`,
+            `address=${SR_TUNNEL_IP}/32`,
+            `dns=${encodeSrValue(CFG.dns.join(","))}`,
+            `mtu=${CFG.mtu}`,
+            `keepalive=${SR_KEEPALIVE}`,
+            `reserved=${SR_RESERVED}`,
+        ];
+        return `wireguard://${encodeURIComponent(wg.privateKey)}@${srHostPort(target)}?${query.join("&")}#${encodeURIComponent(name)}`;
+    });
+    if (!links.length) throw new Error("v2ray subscription is empty");
+    return b64(te.encode(links.join("\n")));
+}
+
 /* ---------------------------------------------------------------------------
  * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
@@ -3096,10 +3126,16 @@ async function handleSub(env, url, ua) {
     const egern = !shadowrocket && (
         String(url.searchParams.get("format") || "").toLowerCase() === "egern"
         || String(ua || "").toLowerCase().includes("egern"));
+    // v2rayN：format=v2ray 参数或 UA 含 v2rayn 时返回 wireguard:// 链接 Base64 列表
+    const v2ray = !shadowrocket && !egern && (
+        String(url.searchParams.get("format") || "").toLowerCase() === "v2ray"
+        || String(ua || "").toLowerCase().includes("v2rayn"));
     let body = "";
     try {
         if (egern) {
             body = 生成Egern订阅(wg, masque);
+        } else if (v2ray) {
+            body = 生成V2ray订阅(wg, masque);
         } else if (shadowrocket) {
             // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存）
             body = 生成Shadowrocket订阅(wg, masque);
@@ -3113,7 +3149,7 @@ async function handleSub(env, url, ua) {
         // 凭证损坏同样不给提示，避免暴露内部状态
         return subNotFound();
     }
-    if (shadowrocket) {
+    if (shadowrocket || v2ray) {
         return new Response(body, { status: 200, headers: TEXT_HEADERS });
     }
     return new Response(body, {
